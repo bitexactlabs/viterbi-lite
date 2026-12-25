@@ -39,11 +39,25 @@ in.
 * The wrapper `viterbi_v7_0` holds TREADY low for 2 clocks after reset (`VL_READY_DELAY`; drops
   the stale input ofdm_decoder offers right after its decoder reset). `VL_L` sets L and
   `VL_EXTRA_LAT` (default 0) adds output latency; `VL_LUTRAM` selects the LUT RAM survivor
-  memory. All are `` `define``s.
+  memory. All are `` `define``s. Some values other than the defaults have
+  [known problems](#known-problems).
 * Latency against the Xilinx core: the Xilinx core outputs a bit about 180 inputs after its
   input, `viterbi_lite` 222. openofdm_rx's receive state machine needs the decoder to be at
   least about as late as the Xilinx core around the HT-SIG field (an output after 84 inputs is
   too early); its regression passes unchanged with 222 and was also run with 244.
+
+### Known problems
+
+The default settings are not affected.
+
+* **`VL_EXTRA_LAT` above 0:** every output bit appears one clock later than it should (two clocks
+  after the input that releases it, not one), and if the decoder is reset right after the last
+  input of a frame, the last output bit is lost. Do not use it: leave `VL_EXTRA_LAT` at 0.
+* **`VL_READY_DELAY` of 16 or more:** only the lowest 4 bits of the value are used, so 16 holds
+  TREADY low for 0 clocks and 17 for 1, and the stale input after reset may be taken as data. Do
+  not use values above 15.
+* **`VL_L` outside the legal values** (multiples of 4 from 8 to 48): the check is in an `initial`
+  block, which synthesis may ignore, so a build may not stop on an illegal value.
 
 ## Architecture
 
@@ -113,8 +127,9 @@ power only; the device's static power is the same for both.
 Zynq-7020 (13 % and 62 % on the ZU9EG), the same 4 BRAM36, and reaches about the same clock
 (both far above openofdm_rx's 100 MHz). Dynamic power, like for like: 68 against 118 mW on the
 Zynq-7020, 77 against 84 mW on the ZU9EG. With `VL_LUTRAM` the survivor memory moves into LUT
-RAM: no BRAM, about 350 more LUTs, and the lowest power. These are out-of-context estimates;
-the power of the Xilinx core rests partly on Vivado's estimate of its internal activity.
+RAM: no BRAM, about 350 more LUTs on the Zynq-7020 and 240 on the ZU9EG, and the lowest power.
+These are out-of-context estimates; the power of the Xilinx core rests partly on Vivado's
+estimate of its internal activity.
 
 Frame errors in openofdm_rx simulation, the same frames and the same noise for both decoders
 (xsim, openwifi-hw's openofdm_rx testbench, test `orx_snr_sweep_test`, seeds 200–207, 480 frames
@@ -170,21 +185,22 @@ Vivado 2022.2):
 | ZedBoard (xc7z020-1) | viterbi_lite | 44,689 (84.0 %) | 57,541 | 109.5 | 164 | −1.082 / +0.010 | timing FAIL |
 | ZedBoard (xc7z020-1) | viterbi_lite, second placement | 45,259 | 57,482 | 109.5 | 164 | +0.054 / +0.012 | timing met |
 
-The builds are of our openwifi-hw tree (ZCU102 Xilinx `ded9bea`, lite `50b55b4`; both ZedBoard
-builds `bd77e3e`). The worst paths are in the AD9361 interface on every row, not in the decoder. On the
-Zynq-7020 the design is 84–85 % full with either decoder and timing is marginal: the standard
-run of the lite build missed by 1.08 ns on 10 `rx_clk` endpoints of the ADI `axi_ad9361`, while
-the decoder's 100 MHz domain met timing. A second implementation from the same optimised
-netlist (place `ExtraTimingOpt`, physical optimisation `AggressiveExplore`, route `Explore`;
-outside the standard build flow) met all timing. Its post-route optimisation replicates logic, so
-compare areas on the standard runs.
+The builds are of our own openwifi-hw tree, which is not public. The worst path is never in the
+decoder: it is in the AD9361 interface on both ZCU102 rows and in the ZedBoard run that failed,
+and in openofdm_tx on the other two ZedBoard rows. On the Zynq-7020 the design is 84–85 % full
+with either decoder and timing is marginal: the standard run of the lite build missed by 1.08
+ns, with 95 failing endpoints, all in the `rx_clk` domain of the ADI `axi_ad9361` interface (10
+setup; 85 asynchronous reset recovery, worst −0.72 ns), while the decoder's 100 MHz domain met
+timing. A second implementation from the same optimised netlist (place `ExtraTimingOpt`,
+physical optimisation `AggressiveExplore`, route `Explore`; outside the standard build flow) met
+all timing. Its post-route optimisation replicates logic, so compare areas on the standard runs.
 
 ### On hardware
 
 ZCU102 + AD9361 (FMCOMMS3), openwifi single link, channel 44 (5 GHz). A second openwifi board
 injects 10,000 frames per rate (1028-byte MPDU) and the board under test counts them; the
-bitstreams alternate, one boot each: `viterbi_lite` (`50b55b4`), Xilinx (`ded9bea`), lite,
-Xilinx. 12 rates (legacy 6/12/24/54 Mbit/s, HT MCS0–7), about 445,000 received frames.
+bitstreams alternate, one boot each: `viterbi_lite`, Xilinx, `viterbi_lite`, Xilinx (the ZCU102
+builds above). 12 rates (legacy 6/12/24/54 Mbit/s, HT MCS0–7), about 445,000 received frames.
 
 | decoder | boot | received | bad FCS | bad FCS / received |
 |---|---|---|---|---|
@@ -196,14 +212,19 @@ Xilinx. 12 rates (legacy 6/12/24/54 Mbit/s, HT MCS0–7), about 445,000 received
 | Xilinx v9.1 | both | 218,385 | 850 | 0.39 % |
 
 The decoding error rates are equal within the variation between boots (each decoder had one
-good and one bad boot; RSSI −47 to −50 dBm). Frames that were not received at all (3–12 %, the
-same for both, independent of the rate) follow the other traffic on the channel.
+good and one bad boot; RSSI −46 to −50 dBm, recorded in the second boot of each). Frames that
+were not received at all: 4.5–10.2 % per boot over the four boots (2.2–14.4 % per rate and boot).
+The two decoders ran in different boots and the other traffic on the channel was not controlled,
+so these numbers say nothing about either decoder.
 
 ACK response time (end of the received frame to the start of the ACK, from the board's own
-baseband capture, default driver setting): `viterbi_lite` 16.36–16.48 µs (standard deviation
-about 0.05 µs), Xilinx core 15.81–15.92 µs; the two boots of each bitstream agree within
-0.03 µs. Of the 0.55–0.58 µs difference about 0.35 µs is the decoder latency (whole-chip
-simulation in openwifi-hw: +0.35–0.40 µs); the rest is not explained yet. Both are within the SIFS
+baseband capture, default driver setting): `viterbi_lite` 16.36–16.48 µs, Xilinx core
+15.80–15.92 µs (means per rate; standard deviation 0.03–0.08 µs, leaving out one `viterbi_lite`
+capture that measured 7.45 µs); the two boots of each bitstream agree within 0.03 µs. In these
+four boots the difference is 0.54–0.58 µs, of which about 0.35 µs is the decoder latency
+(whole-chip simulation in openwifi-hw: +0.35–0.40 µs); the rest is not explained yet. The ACK time
+itself moves by up to about 0.2 µs from one boot to another (see the second boot at 46 below), so
+this is the difference in these boots, not a constant. Both are within the SIFS
 tolerance of 802.11 (16 µs ± 10 % of the 9 µs slot time, as measured on the medium; this
 measurement is at baseband).
 
@@ -220,7 +241,7 @@ ACKs per rate and setting, the same two boards:
 | Xilinx core, 51 | 15.80–15.82 µs | 15.82–15.84 µs | 15.86–15.87 µs | 15.92 µs | |
 
 (means; standard deviation 0.06–0.10 µs.) A second boot at 46 measured 15.70 / 15.70 / 15.72 /
-15.73 µs (15.55–15.90 µs), about 0.15 µs lower than the first, with the same decoding latency.
+15.73 µs (15.55–15.90 µs), 0.15–0.23 µs lower than the first, with the same decoding latency.
 Over both boots the 46 setting is −0.19 to +0.07 µs from the Xilinx core (measured on another
 boot) depending on rate, and every ACK at 46 is between 15.55 and 16.10 µs, inside the SIFS
 tolerance. The decoding latency does not change with the setting.
@@ -229,11 +250,10 @@ In the runs above the sending board's TX status showed no ACK received: its inje
 carried a transmitter address that is not its own MAC, so the ACK went to that address and the
 sender's hardware does not count it. In the second boot at 46 the sender used its own MAC: its
 hardware counted the ACK for 87 % (legacy 6), 92 % (legacy 24), 94 % (MCS0) and 92 % (MCS7) of
-300 frames each, single attempt, no retries, other traffic on the channel. The default setting
-was not run with the sender's own MAC, so whether the 6–13 % missing ACKs are due to the timing
-or to the channel is not known.
+300 frames each, single attempt, no retries, other traffic on the channel. Whether the
+6–13 % missing ACKs are due to the timing or to the channel cannot be told from this run.
 
-Continuous run, `viterbi_lite` (`50b55b4`), 4 hours (2026-12-06 09:31–13:31 UTC), the same
+Continuous run, `viterbi_lite` (the same build), 4 hours (2026-12-06 09:31–13:31 UTC), the same
 link (other board injecting, channel 44): 48 five-minute records without a gap (spacing
 299–301 s), the receiver never stopped, no driver receive failures. 3,575,233 frames received,
 3,570,327 good, 4,906 bad FCS (0.137 %).
@@ -245,8 +265,8 @@ link (other board injecting, channel 44): 48 five-minute records without a gap (
 | 3 | 236.8 | 0.130 % |
 | 4 | 247.8 | 0.126 % |
 
-Good frames per 5-minute record: 214–278 per second. The lowest hour (3) is the hour with the
-most other traffic on the channel (about 263 frames/s from other stations, peak 311/s).
+Good frames per 5-minute record: 214–279 per second. The lowest hour (3) is the hour with the
+most other traffic on the channel (about 260 frames/s from other stations, peak 311/s).
 
 ## Files
 
@@ -292,8 +312,9 @@ Xilinx decoder; `"lite lite_lutram"` runs without one.
    `"[file normalize "$origin_dir/ip_repo/viterbi/viterbi_v7_0.xci"]"`; replace that entry with
    the two files (`$origin_dir/verilog/viterbi_lite.sv`, `$origin_dir/verilog/viterbi_v7_0_lite.sv`),
    then package openofdm_rx and build as usual. No Viterbi licence
-   is needed. Build options are `` `define``s: `VL_L` (block length, default 44),
-   `VL_EXTRA_LAT`, `VL_LUTRAM` (survivor memory in LUT RAM), `VL_READY_DELAY`.
+   is needed. Build options are `` `define``s: `VL_L` (block length, default 44) and `VL_LUTRAM`
+   (survivor memory in LUT RAM). Leave `VL_EXTRA_LAT` and `VL_READY_DELAY` at their defaults
+   ([known problems](#known-problems)).
 2. **Simulation.** Compile the two files of `src/` in place of the Xilinx Viterbi simulation
    model.
 3. **ACK delay.** The decoder outputs about 0.5 µs later than the Xilinx core, so with the
@@ -326,21 +347,29 @@ Xilinx decoder; `"lite lite_lutram"` runs without one.
 * [x] openwifi built with `viterbi_lite` on ZCU102 (gate PASS) and ZedBoard (Zynq-7020, timing
       met with a second placement), against the Xilinx core (above)
 * [x] on hardware against the Xilinx core: decoding error rate equal within boot-to-boot
-      variation, ACK 0.55–0.58 µs later, within the SIFS tolerance (above)
+      variation, ACK 0.54–0.58 µs later in these runs, within the SIFS tolerance (above)
 * [x] ACK delay trimmed with the driver register, measured on the board: register 18 = 46
       brings it back near the Xilinx core (−0.19 to +0.07 µs over two boots); the sender's
       hardware counted 87–94 % of the ACKs at 46 (above)
-* [ ] ACK accepted by the sender: default setting against 46 in the same boot, sender's own MAC
-* [x] where to set register 18 = 46 for `viterbi_lite` builds: our board setup script, after
-      the driver and the channel are up, only for bitstreams whose `FPGA_GIT_REV` is on its list
-      of `viterbi_lite` builds (now `50b55b4`); read back before each test and after channel
-      changes. Not run on the board yet. **Every new `viterbi_lite` build's `FPGA_GIT_REV` has to
-      be added to that list**; the board flow stops on a build that looks like `viterbi_lite`
-      but is not listed.
 * [x] 4-hour continuous run on the board: no stop, bad FCS 0.13–0.16 % per hour (above)
 * [ ] why `viterbi_lite` decodes more frames than the Xilinx core in simulation (traceback
       depth, or latency in openofdm_rx's HT path?); not visible on hardware
 * [x] licence: Apache-2.0, copyright The BitExact Labs Authors (`LICENSE`, SPDX headers in every source file)
+
+## Corrections
+
+2026-12-25, this file only; the code is unchanged:
+
+* Frames not received on the board: this page said "3–12 %, the same for both, independent of the
+  rate" and put it down to the other traffic on the channel. That was wrong; the range is wider,
+  it was not the same for both, and the cause was not established.
+* Whole design: this page said that the worst timing path is in the AD9361 interface on every row
+  and that the failing ZedBoard run missed timing on 10 endpoints. Two ZedBoard rows have it in
+  openofdm_tx, and 95 endpoints failed.
+* Several small ranges (LUT RAM cost on the ZU9EG, RSSI, ACK times, frame rates of the continuous
+  run) now match the records.
+* Added: known problems of three build options. Removed: references to builds and a script that
+  are not public.
 
 ## Contact
 
